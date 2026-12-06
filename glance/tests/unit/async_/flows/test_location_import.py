@@ -24,6 +24,8 @@ from oslo_utils import units
 import glance.async_.flows.location_import as import_flow
 from glance.common import exception
 from glance import context
+import glance.db
+import glance.domain
 from glance import task_cancellation_tracker as task_tracker
 import glance.tests.unit.utils as unit_test_utils
 import glance.tests.utils as test_utils
@@ -359,6 +361,54 @@ class TestCalculateHashTask(test_utils.BaseTestCase):
                                                       hashing_algo)
         self.image.get_data.side_effect = store.exceptions.NotFound
         hash_calculation.execute()
+
+
+class TestCalculateHashConcurrentUpdate(test_utils.BaseTestCase):
+    """Hashing must not undo image updates made while it reads the data."""
+
+    def setUp(self):
+        super(TestCalculateHashConcurrentUpdate, self).setUp()
+        self.config(do_secure_hash=True)
+        self.db = unit_test_utils.FakeDB(initialize=False)
+        self.context = context.RequestContext(user_id=TENANT1,
+                                              project_id=TENANT1,
+                                              overwrite=False)
+        self.image_repo = glance.db.ImageRepo(self.context, self.db)
+        self.db.image_create(None, {
+            'id': IMAGE_ID1, 'owner': TENANT1, 'status': 'active',
+            'disk_format': 'raw', 'container_format': 'bare',
+            'properties': {'hw_disk_bus': 'scsi',
+                           'hw_scsi_model': 'virtio-scsi'}})
+
+    def _update_image_while_reading(self, *args, **kwargs):
+        # Another request (a PATCH) updates the image while the hash
+        # task is still reading its data.
+        other_repo = glance.db.ImageRepo(self.context, self.db)
+        image = other_repo.get(IMAGE_ID1)
+        image.extra_properties['hw_disk_bus'] = 'virtio'
+        image.extra_properties['os_distro'] = 'ubuntu'
+        del image.extra_properties['hw_scsi_model']
+        other_repo.save(image)
+        return iter([b'*' * units.Ki])
+
+    @mock.patch.object(task_tracker, 'signal_finished')
+    @mock.patch.object(task_tracker, 'register_operation')
+    def test_execute_keeps_concurrent_property_updates(
+            self, mock_register_operation, mock_signal_finished):
+        hash_calculation = import_flow._CalculateHash(
+            TASK_ID1, TASK_TYPE, self.image_repo, IMAGE_ID1,
+            CONF.hashing_algorithm)
+        with mock.patch.object(glance.domain.Image, 'get_data',
+                               side_effect=self._update_image_while_reading):
+            hash_calculation.execute()
+
+        image = glance.db.ImageRepo(self.context, self.db).get(IMAGE_ID1)
+        expected = hashlib.new(CONF.hashing_algorithm,
+                               b'*' * units.Ki).hexdigest()
+        self.assertEqual(expected, image.os_hash_value)
+        self.assertIsNotNone(image.checksum)
+        self.assertEqual({'hw_disk_bus': 'virtio', 'os_distro': 'ubuntu'},
+                         dict(image.extra_properties))
 
 
 class TestVerifyValidationDataTask(test_utils.BaseTestCase):

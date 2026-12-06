@@ -91,6 +91,20 @@ class _CalculateHash(task.Task):
         image.checksum = current_checksum.hexdigest()
         image.os_hash_value = current_os_hash_value.hexdigest()
 
+    def _save_hash(self, image):
+        # NOTE(fivetime): Reading the data can take many minutes, and the
+        # image may be updated by other requests in the meantime. Save the
+        # result on a fresh copy, so that those updates are not undone.
+        latest = self.image_repo.get(self.image_id)
+        latest.checksum = image.checksum
+        latest.os_hash_value = image.os_hash_value
+        self.image_repo.save(latest)
+
+    def _clear_hash_op_host(self):
+        latest = self.image_repo.get(self.image_id)
+        latest.extra_properties.pop('os_glance_hash_op_host', None)
+        self.image_repo.save(latest)
+
     def _set_checksum_and_hash(self, image):
         tracker.register_operation(self.task_id)
         retries = 0
@@ -98,7 +112,7 @@ class _CalculateHash(task.Task):
             retries += 1
             try:
                 self._calculate_hash(image)
-                self.image_repo.save(image)
+                self._save_hash(image)
             except _HashCalculationCanceled as e:
                 with excutils.save_and_reraise_exception():
                     LOG.debug('Hash calculation cancelled: %s', e)
@@ -133,8 +147,7 @@ class _CalculateHash(task.Task):
                             'backend'), {'image_id': self.image_id})
             finally:
                 tracker.signal_finished(self.task_id)
-                image.extra_properties.pop('os_glance_hash_op_host', None)
-                self.image_repo.save(image)
+                self._clear_hash_op_host()
 
     def execute(self):
         image = self.image_repo.get(self.image_id)

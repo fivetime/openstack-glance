@@ -1,0 +1,9 @@
+---
+fixes:
+  - |
+    Adding a location with the ``POST /v2/images/{image_id}/locations``
+    API makes the image active and calculates its hash in the background.
+    When the hash calculation finished, it saved the copy of the image it
+    had read at the start, so that image properties changed in the
+    meantime were reverted, removed or restored. The hash and checksum are
+    now saved on the current image, and other changes are kept.
